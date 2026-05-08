@@ -2029,35 +2029,6 @@ fn check_null_defaults(conn: &Connection, checks: &mut Vec<CheckResult>) {
 }
 
 fn check_issue_write_probe(conn: &Connection, checks: &mut Vec<CheckResult>) {
-    let issue_id = match conn.query_row("SELECT id FROM issues ORDER BY id LIMIT 1") {
-        Ok(row) => row
-            .get(0)
-            .and_then(SqliteValue::as_text)
-            .map(ToString::to_string),
-        Err(FrankenError::QueryReturnedNoRows) => None,
-        Err(err) => {
-            push_check(
-                checks,
-                "db.write_probe",
-                CheckStatus::Error,
-                Some(format!("Failed to select probe issue: {err}")),
-                None,
-            );
-            return;
-        }
-    };
-
-    let Some(issue_id) = issue_id else {
-        push_check(
-            checks,
-            "db.write_probe",
-            CheckStatus::Ok,
-            Some("No issues available for rollback-only write probe".to_string()),
-            None,
-        );
-        return;
-    };
-
     let begin_result = conn.execute("BEGIN IMMEDIATE");
     if let Err(err) = begin_result {
         let status = if err.is_transient() {
@@ -2070,10 +2041,41 @@ fn check_issue_write_probe(conn: &Connection, checks: &mut Vec<CheckResult>) {
             "db.write_probe",
             status,
             Some(format!("Failed to begin rollback-only write probe: {err}")),
-            Some(serde_json::json!({ "issue_id": issue_id })),
+            None,
         );
         return;
     }
+
+    let issue_id = match conn.query_row("SELECT id FROM issues ORDER BY id LIMIT 1") {
+        Ok(row) => row
+            .get(0)
+            .and_then(SqliteValue::as_text)
+            .map(ToString::to_string),
+        Err(FrankenError::QueryReturnedNoRows) => None,
+        Err(err) => {
+            let _ = conn.execute("ROLLBACK");
+            push_check(
+                checks,
+                "db.write_probe",
+                CheckStatus::Error,
+                Some(format!("Failed to select probe issue: {err}")),
+                None,
+            );
+            return;
+        }
+    };
+
+    let Some(issue_id) = issue_id else {
+        let _ = conn.execute("ROLLBACK");
+        push_check(
+            checks,
+            "db.write_probe",
+            CheckStatus::Ok,
+            Some("No issues available for rollback-only write probe".to_string()),
+            None,
+        );
+        return;
+    };
 
     let update_result = conn.execute_with_params(
         "UPDATE issues SET priority = priority, status = status WHERE id = ?",
@@ -4438,7 +4440,7 @@ mod tests {
             check.message
         );
 
-        lock_conn.execute("ROLLBACK").unwrap();
+        let _ = lock_conn.execute("ROLLBACK");
     }
 
     #[test]

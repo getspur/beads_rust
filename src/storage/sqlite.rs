@@ -20,6 +20,7 @@ use fsqlite::Connection;
 use fsqlite::compat::{OpenFlags, open_with_flags};
 use fsqlite_error::FrankenError;
 use fsqlite_types::SqliteValue;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Read;
@@ -69,8 +70,17 @@ const KNOWN_METADATA_DEFAULTS: [(&str, &str); 7] = [
 #[derive(Debug)]
 pub struct SqliteStorage {
     conn: Connection,
+    db_path: Option<PathBuf>,
+    has_mutated: Cell<bool>,
+    checkpoint_wal_on_drop: Cell<bool>,
     /// Track mutations to trigger periodic WAL checkpoints.
-    mutation_count: u32,
+    mutation_count: Cell<u32>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WalCheckpointStatus {
+    busy: bool,
+    fully_checkpointed: bool,
 }
 
 /// Context for a mutation operation, tracking side effects.
@@ -239,10 +249,11 @@ impl MutationContext {
 }
 
 impl SqliteStorage {
-    fn with_connection_write_transaction<F, R>(conn: &Connection, mut f: F) -> Result<R>
+    fn with_connection_write_transaction<F, R>(&self, mut f: F) -> Result<R>
     where
         F: FnMut(&Connection) -> Result<R>,
     {
+        let conn = &self.conn;
         // Issue #219: same retry parameters as with_write_transaction (see
         // that method for rationale).  This static variant is used for
         // blocked-cache rebuilds and metadata writes which also contend for
@@ -265,7 +276,10 @@ impl SqliteStorage {
 
             match f(conn) {
                 Ok(result) => match conn.execute("COMMIT") {
-                    Ok(_) => return Ok(result),
+                    Ok(_) => {
+                        self.record_mutation();
+                        return Ok(result);
+                    }
                     Err(e) if e.is_transient() && attempt < MAX_RETRIES - 1 => {
                         if let Err(rb_err) = conn.execute("ROLLBACK") {
                             tracing::warn!(
@@ -305,6 +319,44 @@ impl SqliteStorage {
                     .into(),
             )
         }))
+    }
+
+    fn record_mutation(&self) {
+        self.has_mutated.set(true);
+        self.mutation_count.set(self.mutation_count.get() + 1);
+        if self.mutation_count.get() >= WAL_CHECKPOINT_INTERVAL {
+            self.mutation_count.set(0);
+            self.try_wal_checkpoint();
+        }
+    }
+
+    fn remove_truncated_wal_sidecar(db_path: &Path) {
+        let wal_path = PathBuf::from(format!("{}-wal", db_path.to_string_lossy()));
+        if std::fs::metadata(&wal_path).is_ok_and(|meta| meta.is_file()) {
+            let _ = std::fs::remove_file(wal_path);
+        }
+    }
+
+    fn wal_checkpoint(&self, mode: &str) -> Result<WalCheckpointStatus> {
+        let rows = self.conn.query(&format!("PRAGMA wal_checkpoint({mode})"))?;
+        let first = rows.first();
+        let busy = first
+            .and_then(|row| row.get(0))
+            .and_then(SqliteValue::as_integer)
+            .unwrap_or(0)
+            != 0;
+        let log_frames = first
+            .and_then(|row| row.get(1))
+            .and_then(SqliteValue::as_integer)
+            .unwrap_or(-1);
+        let checkpointed_frames = first
+            .and_then(|row| row.get(2))
+            .and_then(SqliteValue::as_integer)
+            .unwrap_or(-1);
+        Ok(WalCheckpointStatus {
+            busy,
+            fully_checkpointed: !busy && log_frames >= 0 && log_frames == checkpointed_frames,
+        })
     }
 
     fn metadata_key_exists(conn: &Connection, key: &str) -> Result<bool> {
@@ -432,7 +484,7 @@ impl SqliteStorage {
         // can only be changed outside an active transaction.  fsqlite can
         // surface false FK violations on blocked_issues_cache inserts (#215).
         self.conn.execute("PRAGMA foreign_keys = OFF")?;
-        let result = Self::with_connection_write_transaction(&self.conn, |conn| {
+        let result = self.with_connection_write_transaction(|conn| {
             let refreshed = Self::apply_blocked_cache_refresh_plan(conn, plan)?;
             Self::upsert_metadata_key_in_tx(conn, BLOCKED_CACHE_STATE_KEY, METADATA_EMPTY_VALUE)?;
             tracing::debug!(operation = op, refreshed, "Refreshed blocked issues cache");
@@ -492,7 +544,7 @@ impl SqliteStorage {
         // can only be changed outside an active transaction.  fsqlite can
         // surface false FK violations on blocked_issues_cache inserts (#215).
         self.conn.execute("PRAGMA foreign_keys = OFF")?;
-        let result = Self::with_connection_write_transaction(&self.conn, |conn| {
+        let result = self.with_connection_write_transaction(|conn| {
             if !Self::metadata_equals(conn, BLOCKED_CACHE_STATE_KEY, BLOCKED_CACHE_STATE_STALE)? {
                 return Ok(false);
             }
@@ -542,7 +594,10 @@ impl SqliteStorage {
         Self::ensure_known_metadata_defaults(&conn)?;
         Ok(Self {
             conn,
-            mutation_count: 0,
+            db_path: Some(path.to_path_buf()),
+            has_mutated: Cell::new(false),
+            checkpoint_wal_on_drop: Cell::new(false),
+            mutation_count: Cell::new(0),
         })
     }
 
@@ -560,7 +615,10 @@ impl SqliteStorage {
         if runtime_schema_compatible(&conn) {
             return Ok(Some(Self {
                 conn,
-                mutation_count: 0,
+                db_path: Some(path.to_path_buf()),
+                has_mutated: Cell::new(false),
+                checkpoint_wal_on_drop: Cell::new(false),
+                mutation_count: Cell::new(0),
             }));
         }
 
@@ -587,8 +645,21 @@ impl SqliteStorage {
         Self::ensure_known_metadata_defaults(&conn)?;
         Ok(Self {
             conn,
-            mutation_count: 0,
+            db_path: Some(path),
+            has_mutated: Cell::new(false),
+            checkpoint_wal_on_drop: Cell::new(false),
+            mutation_count: Cell::new(0),
         })
+    }
+
+    /// Enable a best-effort WAL drain when this handle drops after a mutation.
+    ///
+    /// This is opt-in because fsqlite's checkpoint implementation can report a
+    /// complete checkpoint while leaving a stale WAL sidecar behind. Callers
+    /// should only enable it for short-lived writer handles that are externally
+    /// serialized against other writers.
+    pub fn checkpoint_wal_on_drop(&self) {
+        self.checkpoint_wal_on_drop.set(true);
     }
 
     /// Drop and recreate all data tables, preserving `config` and `metadata`.
@@ -899,11 +970,7 @@ impl SqliteStorage {
                             // Periodic WAL checkpoint to prevent unbounded WAL growth.
                             // Uses PASSIVE mode so it never blocks concurrent readers
                             // or writers (issue #219).
-                            self.mutation_count += 1;
-                            if self.mutation_count >= WAL_CHECKPOINT_INTERVAL {
-                                self.mutation_count = 0;
-                                self.try_wal_checkpoint();
-                            }
+                            self.record_mutation();
                             return Ok(result);
                         }
                         Err(e) if e.is_transient() && attempt < MAX_RETRIES - 1 => {
@@ -6229,7 +6296,7 @@ impl SqliteStorage {
     ///
     /// Returns an error if the database update fails.
     pub(crate) fn set_metadata_shared(&self, key: &str, value: &str) -> Result<()> {
-        Self::with_connection_write_transaction(&self.conn, |conn| {
+        self.with_connection_write_transaction(|conn| {
             Self::upsert_metadata_key_in_tx(conn, key, value)?;
             Ok(())
         })
@@ -7899,11 +7966,55 @@ fn dedupe_preserving_order(values: &[String]) -> Vec<String> {
 
 impl Drop for SqliteStorage {
     fn drop(&mut self) {
-        // Do not checkpoint on drop. Read-only CLI commands were turning
-        // teardown into a write-like operation, which created spurious busy
-        // failures under parallel read traffic.
+        let should_checkpoint_on_drop = self.has_mutated.get() && self.checkpoint_wal_on_drop.get();
+        let db_path = if should_checkpoint_on_drop {
+            self.db_path.clone()
+        } else {
+            None
+        };
+        let mut remove_checkpointed_wal = false;
+
+        // Opt-in backport of Dicklesworthstone/beads_rust#270 (commit
+        // 5f1b807e), hardened for SPUR's many-process workload. Generic
+        // beads handles keep the pre-#270 "no checkpoint on drop" behavior:
+        // fsqlite currently reports all frames checkpointed while leaving a
+        // stale WAL sidecar behind, and unconditional Drop checkpointing can
+        // break direct-Connection live write probes. SPUR enables this only
+        // for externally serialized write handles, where each per-call handle
+        // would otherwise drop before reaching the periodic 50-write
+        // checkpoint interval.
+        //
+        // TRUNCATE respects busy_timeout, which SPUR sets to 5s. Under
+        // continuous reader pressure from 50+ concurrent brain processes,
+        // that could stall .write.lock for up to 5s per writer. We force
+        // busy_timeout=0 for this final call and fall back to PASSIVE on busy.
+        // PASSIVE never blocks. If fsqlite reports a non-busy checkpoint with
+        // all frames copied but leaves the sidecar file on disk, remove it
+        // after close; the WAL is redundant at that point.
+        if should_checkpoint_on_drop {
+            let _ = self.conn.execute("PRAGMA busy_timeout = 0");
+            match self.wal_checkpoint("TRUNCATE") {
+                Ok(status) if !status.busy => {
+                    remove_checkpointed_wal = status.fully_checkpointed;
+                }
+                Ok(_) => {
+                    tracing::debug!("WAL TRUNCATE on drop busy; falling back to PASSIVE");
+                    let _ = self.wal_checkpoint("PASSIVE");
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        error = %e,
+                        "WAL TRUNCATE on drop busy; falling back to PASSIVE"
+                    );
+                    let _ = self.wal_checkpoint("PASSIVE");
+                }
+            }
+        }
         // Explicitly close the connection to avoid fsqlite drop_close warnings.
         let _ = self.conn.close_in_place();
+        if remove_checkpointed_wal && let Some(db_path) = db_path {
+            Self::remove_truncated_wal_sidecar(&db_path);
+        }
     }
 }
 
@@ -12016,7 +12127,10 @@ mod tests {
 
         let storage = SqliteStorage {
             conn,
-            mutation_count: 0,
+            db_path: None,
+            has_mutated: Cell::new(false),
+            checkpoint_wal_on_drop: Cell::new(false),
+            mutation_count: Cell::new(0),
         };
         let timestamp = Utc.with_ymd_and_hms(2026, 3, 11, 0, 0, 0).unwrap();
         let stamp = timestamp.to_rfc3339();
@@ -12964,10 +13078,9 @@ mod tests {
     fn connection_write_transaction_propagates_body_error() {
         let dir = TempDir::new().unwrap();
         let storage = SqliteStorage::open(&dir.path().join("test.db")).unwrap();
-        let result: Result<()> =
-            SqliteStorage::with_connection_write_transaction(&storage.conn, |_| {
-                Err(crate::error::BeadsError::Config("conn test error".into()))
-            });
+        let result: Result<()> = storage.with_connection_write_transaction(|_| {
+            Err(crate::error::BeadsError::Config("conn test error".into()))
+        });
         assert!(result.is_err());
         let err_msg = result.unwrap_err().to_string();
         assert!(
