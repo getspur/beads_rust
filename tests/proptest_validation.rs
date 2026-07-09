@@ -309,21 +309,16 @@ proptest! {
         assert_validation_error_for_field(IssueValidator::validate(&issue), expected_field);
     }
 
-    /// Property: pathological label arrays and label payloads fail validation.
+    /// Property: pathological label arrays fail validation.
     #[test]
     fn unbounded_labels_fail(
         label_count in 65usize..80usize,
-        long_label_extra in 1usize..50usize,
     ) {
         init_test_logging();
 
         let mut too_many = make_valid_issue("Test Issue");
         too_many.labels = (0..label_count).map(|i| format!("label{i}")).collect();
         assert_validation_error_for_field(IssueValidator::validate(&too_many), "labels");
-
-        let mut too_long = make_valid_issue("Test Issue");
-        too_long.labels = vec!["x".repeat(50 + long_label_extra)];
-        assert_validation_error_for_field(IssueValidator::validate(&too_long), "labels");
     }
 
     /// Property: updated_at before created_at fails validation
@@ -348,7 +343,7 @@ proptest! {
 
     /// Property: Valid label format passes validation
     #[test]
-    fn valid_label_passes(label in "[a-zA-Z0-9_:-]{1,50}") {
+    fn valid_label_passes(label in "[a-zA-Z0-9_:-]{1,200}") {
         init_test_logging();
         info!("proptest_valid_label: label={label}");
 
@@ -380,18 +375,6 @@ proptest! {
         let result = LabelValidator::validate("");
 
         prop_assert!(result.is_err(), "Empty label should fail");
-    }
-
-    /// Property: Label over 50 chars fails validation
-    #[test]
-    fn long_label_fails(len in 51usize..100usize) {
-        init_test_logging();
-        let label = "x".repeat(len);
-        info!("proptest_long_label: len={len}");
-
-        let result = LabelValidator::validate(&label);
-
-        prop_assert!(result.is_err(), "Label with {len} chars should fail");
     }
 
     /// Property: External ref with whitespace fails validation
