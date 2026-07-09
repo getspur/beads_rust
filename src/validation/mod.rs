@@ -181,7 +181,7 @@ impl DependencyValidator {
 pub struct LabelValidator;
 
 impl LabelValidator {
-    /// Validate a label for length and allowed characters.
+    /// Validate a label for allowed characters.
     ///
     /// # Errors
     ///
@@ -189,10 +189,6 @@ impl LabelValidator {
     pub fn validate(label: &str) -> Result<(), ValidationError> {
         if label.is_empty() {
             return Err(ValidationError::new("label", "cannot be empty"));
-        }
-
-        if label.len() > 50 {
-            return Err(ValidationError::new("label", "exceeds 50 characters"));
         }
 
         if !label
@@ -518,6 +514,12 @@ mod tests {
     #[test]
     fn label_validation_allows_namespaced_labels() {
         assert!(LabelValidator::validate("team:backend").is_ok());
+    }
+
+    #[test]
+    fn label_validation_accepts_long_labels() {
+        let label = "x".repeat(100);
+        assert!(LabelValidator::validate(&label).is_ok());
     }
 
     #[test]
