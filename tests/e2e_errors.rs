@@ -1054,8 +1054,8 @@ fn e2e_structured_error_label_validation() {
 }
 
 #[test]
-fn e2e_structured_error_label_too_long() {
-    let _log = common::test_log("e2e_structured_error_label_too_long");
+fn e2e_structured_error_label_long_accepted() {
+    let _log = common::test_log("e2e_structured_error_label_long_accepted");
     let workspace = BrWorkspace::new();
 
     let init = run_br(&workspace, ["init"], "init");
@@ -1065,21 +1065,14 @@ fn e2e_structured_error_label_too_long() {
     assert!(create.status.success());
     let id = parse_created_id(&create.stdout);
 
-    // Create a label that exceeds 50 characters
+    // Labels exceeding 50 chars are now accepted (50-char cap was removed)
     let long_label = "a".repeat(60);
     let result = run_br(
         &workspace,
         ["update", &id, "--add-label", &long_label, "--json"],
         "update_long_label_json",
     );
-    assert!(!result.status.success());
-    assert_eq!(result.status.code(), Some(4), "exit code should be 4");
-
-    let json = parse_error_json(&result.stderr).expect("should be valid JSON");
-    assert!(verify_error_structure(&json), "missing required fields");
-
-    let error = &json["error"];
-    assert_eq!(error["code"], "VALIDATION_FAILED");
+    assert!(result.status.success(), "long label should be accepted");
 }
 
 #[test]
