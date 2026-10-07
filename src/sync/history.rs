@@ -392,6 +392,97 @@ mod tests {
     }
 
     #[test]
+    fn test_deduplication_prunes_expired_history() {
+        let temp = TempDir::new().unwrap();
+        let history_dir = temp.path().join(".br_history");
+        fs::create_dir(&history_dir).unwrap();
+        let target = temp.path().join("issues.jsonl");
+        fs::write(&target, b"current").unwrap();
+        let config = HistoryConfig::default();
+        let now = Utc::now();
+        let expired_at = now - chrono::Duration::days(i64::from(config.max_age_days) + 1);
+        let expired = history_dir.join(format!(
+            "issues.{}.jsonl",
+            expired_at.format("%Y%m%d_%H%M%S")
+        ));
+        let recent = history_dir.join(format!(
+            "issues.{}.jsonl",
+            (now - chrono::Duration::hours(1)).format("%Y%m%d_%H%M%S")
+        ));
+        let unrelated = history_dir.join(format!(
+            "archive.{}.jsonl",
+            expired_at.format("%Y%m%d_%H%M%S")
+        ));
+        fs::write(&expired, b"old").unwrap();
+        fs::write(&recent, b"current").unwrap();
+        fs::write(&unrelated, b"other stem").unwrap();
+
+        backup_before_export(temp.path(), &config, &target).unwrap();
+
+        assert!(!expired.exists());
+        assert!(unrelated.exists(), "rotation is scoped to the target stem");
+        let backups = list_backups(&history_dir, Some("issues.")).unwrap();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(backups[0].path, recent, "fresh identical backup is reused");
+        assert_eq!(fs::read(&recent).unwrap(), b"current");
+    }
+
+    #[test]
+    fn test_deduplication_honors_reduced_count() {
+        let temp = TempDir::new().unwrap();
+        let history_dir = temp.path().join(".br_history");
+        fs::create_dir(&history_dir).unwrap();
+        let target = temp.path().join("issues.jsonl");
+        fs::write(&target, b"current").unwrap();
+        let config = HistoryConfig {
+            max_count: 1,
+            ..HistoryConfig::default()
+        };
+        let now = Utc::now();
+        for hours in [1, 2] {
+            let timestamp = now - chrono::Duration::hours(hours);
+            fs::write(
+                history_dir.join(format!(
+                    "issues.{}.jsonl",
+                    timestamp.format("%Y%m%d_%H%M%S")
+                )),
+                b"current",
+            )
+            .unwrap();
+        }
+
+        backup_before_export(temp.path(), &config, &target).unwrap();
+
+        let backups = list_backups(&history_dir, None).unwrap();
+        assert_eq!(backups.len(), config.max_count);
+        assert_eq!(fs::read(&backups[0].path).unwrap(), b"current");
+    }
+
+    #[test]
+    fn test_deduplication_refreshes_expired_last_backup() {
+        let temp = TempDir::new().unwrap();
+        let history_dir = temp.path().join(".br_history");
+        fs::create_dir(&history_dir).unwrap();
+        let target = temp.path().join("issues.jsonl");
+        fs::write(&target, b"recoverable").unwrap();
+        let config = HistoryConfig::default();
+        let expired_at = Utc::now() - chrono::Duration::days(i64::from(config.max_age_days) + 1);
+        let expired = history_dir.join(format!(
+            "issues.{}.jsonl",
+            expired_at.format("%Y%m%d_%H%M%S")
+        ));
+        fs::write(&expired, b"recoverable").unwrap();
+
+        backup_before_export(temp.path(), &config, &target).unwrap();
+
+        let backups = list_backups(&history_dir, None).unwrap();
+        assert_eq!(backups.len(), 1, "retain a fresh recoverable generation");
+        assert!(!expired.exists());
+        assert_eq!(fs::read(&backups[0].path).unwrap(), b"recoverable");
+        assert_eq!(fs::read(&target).unwrap(), b"recoverable");
+    }
+
+    #[test]
     fn test_list_backups_parsing() {
         let temp = TempDir::new().unwrap();
         let history_dir = temp.path();
