@@ -420,7 +420,7 @@ mod tests {
             (now - chrono::Duration::hours(1)).format("%Y%m%d_%H%M%S")
         ));
         let unrelated = history_dir.join(format!(
-            "archive.{}.jsonl",
+            "issues.archive.{}.jsonl",
             expired_at.format("%Y%m%d_%H%M%S")
         ));
         fs::write(&expired, b"old").unwrap();
@@ -431,7 +431,11 @@ mod tests {
 
         assert!(!expired.exists());
         assert!(unrelated.exists(), "rotation is scoped to the target stem");
-        let backups = list_backups(&history_dir, Some("issues.")).unwrap();
+        let backups: Vec<_> = list_backups(&history_dir, Some("issues."))
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.path != unrelated)
+            .collect();
         assert_eq!(backups.len(), 1);
         assert_eq!(backups[0].path, recent, "fresh identical backup is reused");
         assert_eq!(fs::read(&recent).unwrap(), b"current");
@@ -466,6 +470,36 @@ mod tests {
         let backups = list_backups(&history_dir, None).unwrap();
         assert_eq!(backups.len(), config.max_count);
         assert_eq!(fs::read(&backups[0].path).unwrap(), b"current");
+    }
+
+    #[test]
+    fn test_deduplication_does_not_reuse_dotted_stem_backup() {
+        let temp = TempDir::new().unwrap();
+        let history_dir = temp.path().join(".br_history");
+        fs::create_dir(&history_dir).unwrap();
+        let target = temp.path().join("issues.jsonl");
+        fs::write(&target, b"current").unwrap();
+        let now = Utc::now();
+        let own = history_dir.join(format!(
+            "issues.{}.jsonl",
+            (now - chrono::Duration::hours(2)).format("%Y%m%d_%H%M%S")
+        ));
+        let other = history_dir.join(format!(
+            "issues.archive.{}.jsonl",
+            (now - chrono::Duration::hours(1)).format("%Y%m%d_%H%M%S")
+        ));
+        fs::write(&own, b"previous").unwrap();
+        fs::write(&other, b"current").unwrap();
+
+        backup_before_export(temp.path(), &HistoryConfig::default(), &target).unwrap();
+
+        assert!(other.exists());
+        assert!(
+            list_backups(&history_dir, None)
+                .unwrap()
+                .iter()
+                .any(|entry| entry.path != other && fs::read(&entry.path).unwrap() == b"current")
+        );
     }
 
     #[test]
