@@ -114,7 +114,10 @@ fn rotate_history(
 ) -> Result<()> {
     // Only rotate backups for this specific file
     let prefix = format!("{file_stem}.");
-    let backups = list_backups(history_dir, Some(&prefix))?;
+    let backups: Vec<_> = list_backups(history_dir, Some(&prefix))?
+        .into_iter()
+        .filter(|entry| backup_matches_stem(entry, file_stem))
+        .collect();
 
     if backups.is_empty() {
         return Ok(());
@@ -219,13 +222,25 @@ pub fn list_backups(history_dir: &Path, filter_prefix: Option<&str>) -> Result<V
     Ok(backups)
 }
 
+fn backup_matches_stem(entry: &BackupEntry, file_stem: &str) -> bool {
+    // Strip the extension and timestamp, preserving any dots in the stem.
+    entry
+        .path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.rsplit_once('.'))
+        .is_some_and(|(stem, _)| stem == file_stem)
+}
+
 fn get_latest_backup(history_dir: &Path, filter_stem: Option<&str>) -> Result<Option<BackupEntry>> {
-    // If filtering by stem, ensure we match "{stem}." to avoid prefix collisions
-    // e.g. "issues" shouldn't match "issues_archive"
+    // Prefix filtering narrows the listing; exact matching also excludes dotted
+    // stems such as "issues.archive" when backing up "issues".
     let prefix = filter_stem.map(|s| format!("{s}."));
     let backups = list_backups(history_dir, prefix.as_deref())?;
 
-    Ok(backups.into_iter().next())
+    Ok(backups
+        .into_iter()
+        .find(|entry| filter_stem.is_none_or(|stem| backup_matches_stem(entry, stem))))
 }
 
 /// Compare two files by content hash.
