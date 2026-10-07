@@ -96,6 +96,13 @@ Paths outside `.beads/` require the explicit `--allow-external-jsonl` opt-in.
 `BEADS_JSONL` paths that still target `.beads/`), br creates timestamped backups in
 `.beads/.br_history/` before overwriting.
 
+Backup retention is evaluated on each enabled backup attempt, including when
+the current file matches the newest backup. A matching backup within the age
+limit is reused; an expired matching backup is replaced with a fresh copy before
+rotation. Rotation applies the configured count and age limits to that file's
+history only (defaults: 100 backups and 30 days). Explicit zero limits can retain
+no backups, as before.
+
 **Safety notes:**
 - External paths bypass the default confinement
 - Symlinks pointing outside `.beads/` are rejected

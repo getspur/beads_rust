@@ -69,7 +69,10 @@ pub fn backup_before_export(
         .unwrap_or("issues");
 
     // Create timestamped backup
-    let timestamp = Utc::now().format("%Y%m%d_%H%M%S");
+    // Use one time snapshot for both the reuse decision and rotation, so a
+    // backup cannot expire between those two steps and lose its replacement.
+    let now = Utc::now();
+    let timestamp = now.format("%Y%m%d_%H%M%S");
     let backup_name = format!("{file_stem}.{timestamp}.jsonl");
     let backup_path = history_dir.join(backup_name);
 
@@ -77,20 +80,23 @@ pub fn backup_before_export(
     // We only check against backups that match the target's stem to avoid false positives
     // across different files, though collisions are unlikely with timestamps.
     if let Some(latest) = get_latest_backup(&history_dir, Some(file_stem))? {
-        if files_are_identical(target_path, &latest.path)? {
+        let cutoff = now - chrono::Duration::days(i64::from(config.max_age_days));
+        if latest.timestamp >= cutoff && files_are_identical(target_path, &latest.path)? {
             tracing::debug!(
                 "Skipping backup: identical to latest {}",
                 latest.path.display()
             );
+            rotate_history(&history_dir, config, file_stem, now)?;
             return Ok(());
         }
     }
 
+    // Renew an expired identical backup before rotation removes it.
     fs::copy(target_path, &backup_path).map_err(BeadsError::Io)?;
     tracing::debug!("Created backup: {}", backup_path.display());
 
     // Rotate history for this file stem
-    rotate_history(&history_dir, config, file_stem)?;
+    rotate_history(&history_dir, config, file_stem, now)?;
 
     Ok(())
 }
@@ -100,7 +106,12 @@ pub fn backup_before_export(
 /// # Errors
 ///
 /// Returns an error if listing or deleting backups fails.
-fn rotate_history(history_dir: &Path, config: &HistoryConfig, file_stem: &str) -> Result<()> {
+fn rotate_history(
+    history_dir: &Path,
+    config: &HistoryConfig,
+    file_stem: &str,
+    now: DateTime<Utc>,
+) -> Result<()> {
     // Only rotate backups for this specific file
     let prefix = format!("{file_stem}.");
     let backups = list_backups(history_dir, Some(&prefix))?;
@@ -110,7 +121,6 @@ fn rotate_history(history_dir: &Path, config: &HistoryConfig, file_stem: &str) -
     }
 
     // Determine cutoff time
-    let now = Utc::now();
     let cutoff = now - chrono::Duration::days(i64::from(config.max_age_days));
 
     let mut deleted_count = 0;
@@ -341,7 +351,7 @@ mod tests {
         assert_eq!(backups.len(), 3);
 
         // Run rotation for "issues" stem
-        rotate_history(&history_dir, &config, "issues").unwrap();
+        rotate_history(&history_dir, &config, "issues", now).unwrap();
 
         // Should keep only max_count (2) newest files
         let remaining = list_backups(&history_dir, None).unwrap();
